@@ -4,10 +4,12 @@
     <File Path="git_sergeklokov_setup.bat" />
     <File Path="Readme.md" />
   </Folder>
+  <Project Path="ImportingFilesDemoAPIAngularUI.AppHost/ImportingFilesDemoAPIAngularUI.AppHost.csproj" Id="97556055-3a8e-4840-a817-d3758581e9e3" />
   <Project Path="importingfilesdemoapiangularui.client/importingfilesdemoapiangularui.client.esproj">
     <Build />
     <Deploy />
   </Project>
   <Project Path="ImportingFilesDemoAPIAngularUI.Server/ImportingFilesDemoAPIAngularUI.Server.csproj" />
+  <Project Path="ImportingFilesDemoAPIAngularUI.ServiceDefaults/ImportingFilesDemoAPIAngularUI.ServiceDefaults.csproj" />
   <Project Path="ImportingFilesDemoAPIAngularUI.Tests/ImportingFilesDemoAPIAngularUI.Tests.csproj" />
 </Solution>

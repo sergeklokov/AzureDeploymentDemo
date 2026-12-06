@@ -3,6 +3,8 @@ using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.AddServiceDefaults();
+
 // Add services to the container.
 
 builder.Services.AddControllers();
@@ -15,6 +17,8 @@ builder.Services.AddOpenApi();
 builder.Services.AddScoped<IImportService, ImportService>();
 
 var app = builder.Build();
+
+app.MapDefaultEndpoints();
 
 app.UseDefaultFiles();
 app.MapStaticAssets();
