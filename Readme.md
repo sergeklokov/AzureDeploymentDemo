@@ -21,6 +21,10 @@ Brief instructions to run the solution (server + client) and how to expose Swagg
 - .NET 10 SDK installed
 - Node.js and npm
 - (Optional) Trust the .NET dev certificate for HTTPS: `dotnet dev-certs https --trust`
+- For running with Aspire: Docker Desktop (runs the local SQL Server container)
+- For deploying to Azure: [Azure Developer CLI (azd)](https://aka.ms/azd-install) and an Azure subscription
+
+> See [Running with .NET Aspire](#running-with-net-aspire-local-azure-like-environment) and [Deploying to Azure](#deploying-to-azure-azd--bicep) at the end of this file.
 
 ## Run the API (server)
 1. From the solution root you can run the server project directly:
@@ -266,3 +270,223 @@ You should see columns: `Id`, `SourceType`, `LineNumber`, `RawLine`, `FileName`,
 - **"Login failed for user"** — Check the connection string and SQL Server authentication settings.
 - **"File not found"** — When using `/api/import/from-path`, verify the file path exists and is accessible from the server.
 - **"The file field is required"** — When using `/api/import/file`, make sure you actually selected a file in Swagger (don't just type a path).
+
+---
+
+## Running with .NET Aspire (local Azure-like environment)
+
+[.NET Aspire](https://aspire.dev) runs the whole app locally from a single F5: the API, the Angular UI, and a SQL Server container that stands in for Azure SQL. It also provides a dashboard with logs, traces and environment variables for each service. The same model is later used to deploy to Azure.
+
+This repo uses **Aspire 17.0.1**.
+
+### Projects added by Aspire
+
+| Project | Type | Purpose |
+|---|---|---|
+| `ImportingFilesDemoAPIAngularUI.AppHost` | Console app (startup project) | Orchestrator: describes and starts SQL, the API and the Angular UI. Used only for local runs and deployment; not deployed itself. |
+| `ImportingFilesDemoAPIAngularUI.ServiceDefaults` | Class library | Shared setup referenced by the API: OpenTelemetry, health checks (`/health`, `/alive`), service discovery, HTTP resilience. Compiled into the API. |
+
+### Step 1: Add Aspire to the solution (Visual Studio 2026)
+1. In Visual Studio Installer, make sure the **ASP.NET and web development** workload is installed (it includes the Aspire templates).
+   If the templates are missing, run once: `dotnet new install Aspire.ProjectTemplates`
+2. In Solution Explorer, right-click **ImportingFilesDemoAPIAngularUI.Server** → **Add** → **.NET Aspire Orchestrator Support...**
+3. This creates the AppHost and ServiceDefaults projects, adds them to the solution, adds the project references, and adds two lines to `Server/Program.cs`:
+   ```csharp
+   builder.AddServiceDefaults();   // after WebApplication.CreateBuilder(args)
+   app.MapDefaultEndpoints();      // after builder.Build()
+   ```
+
+### Step 2: Fix the generated AppHost code (Aspire 17)
+The template generates `builder.AddProject<Projects.ImportingFilesDemoAPIAngularUI_Server>(...)`, which fails to compile with:
+
+> The type or namespace name 'ImportingFilesDemoAPIAngularUI_Server' does not exist in the namespace 'Projects'
+
+In Aspire 17 the AppHost is a normal `Microsoft.NET.Sdk` project and no longer generates `Projects.*` classes. Use `AddDotnetProject` with the project path instead (see Step 4). `AddProject("name", path)` also compiles but is marked obsolete.
+
+### Step 3: Add NuGet packages to the AppHost
+Use the same version as `Aspire.Hosting.AppHost` (17.0.1):
+- `Aspire.Hosting.Azure.Sql`: Azure SQL (runs as a container locally)
+- `Aspire.Hosting.JavaScript`: runs the Angular dev server
+
+### Step 4: Configure `AppHost.cs`
+```csharp
+var builder = DistributedApplication.CreateBuilder(args);
+
+// Azure SQL: a SQL Server Docker container locally, a real Azure SQL Database when deployed
+var sql = builder.AddAzureSqlServer("sql")
+    .RunAsContainer(c => c.WithDataVolume().WithLifetime(ContainerLifetime.Persistent));
+
+var phonesDB = sql.AddDatabase("Phones");   // name must match GetConnectionString("Phones")
+
+var server = builder.AddDotnetProject("server", @"..\ImportingFilesDemoAPIAngularUI.Server\ImportingFilesDemoAPIAngularUI.Server.csproj")
+    .WithReference(phonesDB)          // injects ConnectionStrings__Phones into the API
+    .WaitFor(phonesDB)                // API starts after SQL is ready
+    .WithExternalHttpEndpoints();     // public URL in Azure Container Apps
+
+// Angular dev server (ng serve) runs only locally.
+// When published/deployed, the Server project builds Angular into wwwroot and serves the UI itself.
+if (builder.ExecutionContext.IsRunMode)
+{
+    builder.AddJavaScriptApp("client", @"..\importingfilesdemoapiangularui.client", "start")
+        .WithHttpsEndpoint(port: 63874, isProxied: false)   // port is fixed in package.json
+        .WithUrlForEndpoint("https", url => url.DisplayText = "Open UI")
+        .WithEnvironment("ASPNETCORE_URLS", server.GetEndpoint("https"))  // used by src/proxy.conf.js
+        .WithReference(server)
+        .WaitFor(server);
+}
+
+builder.Build().Run();
+```
+
+Notes:
+- `WithReference(phonesDB)` overrides the `Phones` connection string from `appsettings.Development.json`, so `ImportService` needs no code changes. Aspire generates the SQL `sa` password and stores it in the AppHost's user secrets.
+- `AddJavaScriptApp` takes the **folder** that contains `package.json` (not the `.esproj`) and the npm script name (`start`). Use the real lowercase folder name; paths are case-sensitive on Linux.
+- `ASPNETCORE_URLS` tells the Angular proxy (`src/proxy.conf.js`) where the API is running.
+
+### Step 5: Disable SpaProxy
+Otherwise the API also starts `npm start` and the two Angular instances fight over port 63874. In `ImportingFilesDemoAPIAngularUI.Server/Properties/launchSettings.json`, remove (or comment out) this line in both profiles:
+```json
+"ASPNETCORE_HOSTINGSTARTUPASSEMBLIES": "Microsoft.AspNetCore.SpaProxy"
+```
+
+### Step 6: Run
+1. Start Docker Desktop.
+2. Set **ImportingFilesDemoAPIAngularUI.AppHost** as the startup project and press **F5** (or `dotnet run --project ImportingFilesDemoAPIAngularUI.AppHost`).
+3. The Aspire dashboard opens and shows `sql`, `Phones`, `server` and `client`.
+
+| What | URL |
+|---|---|
+| Angular UI | https://localhost:63874 (**Open UI** link on the `client` row) |
+| Swagger | https://localhost:7161/swagger |
+
+`https://localhost:7161/` returns 404 in development. That is expected: with SpaProxy disabled, the API only serves the UI from `wwwroot` after a publish. Use the `client` link for the UI.
+
+The SQL container starts with an empty `Phones` database; the API creates `dbo.FileImports` on first use. To connect with SSMS, copy the connection string from the `Phones` resource in the dashboard.
+
+---
+
+## Deploying to Azure (azd + Bicep)
+
+The app is deployed with the **Azure Developer CLI (azd)**, which reads the AppHost and deploys:
+
+| Azure resource | Purpose |
+|---|---|
+| Resource group `rgSergeTest` | Holds everything; delete it to tear the app down |
+| Azure Container Apps environment (consumption) | Hosts the API, which also serves the built Angular UI, plus the Aspire dashboard |
+| Azure Container Registry (Basic) | Stores the API container image |
+| Log Analytics workspace | Logs from the container apps |
+| Azure SQL server + `Phones` database (serverless, free offer) | Database |
+| User-assigned managed identities | The API connects to SQL with Microsoft Entra ID, so no password is stored |
+
+### Do I need to write `.bicep` or `.yml` files?
+No. The AppHost **is** the infrastructure definition, and azd generates Bicep from it at deploy time. Exporting the Bicep to the repo (`azd infra gen`) is optional but useful when you want to:
+- review exactly what will be created (for example, for IT or security review)
+- keep the infrastructure in source control as IaC
+- customize names, SKUs, tags or networking (for example, a fixed resource group name)
+
+This repo has the Bicep exported, with a fixed resource group name.
+
+### Option A: Deploy without exported Bicep (AppHost only)
+Use this when you start from a project that has only the AppHost and no `infra/` folder. azd generates the Bicep in memory on each deploy and never writes it to disk.
+
+1. **Log in**
+   ```powershell
+   azd auth login
+   ```
+2. **Initialize** from the repo root:
+   ```powershell
+   azd init --from-code -e SergeTest
+   ```
+   - azd detects the AppHost and creates **`azure.yaml`**, a small required file that points azd to the AppHost, plus a git-ignored `.azure/` folder. This is the only file you need; there is no `infra/` folder and no Bicep to write.
+   - Without `-e`, azd asks for an environment name interactively.
+3. **Provision and deploy**
+   ```powershell
+   azd up
+   ```
+   - Pick the subscription and region.
+   - azd builds the API container (the Angular UI is built into it), creates all resources from the AppHost model, and prints the app URL.
+4. **Test** the app at the printed URL.
+5. **Tear down** when done:
+   ```powershell
+   azd down --purge
+   ```
+
+Differences from the exported-Bicep setup:
+- **Resource group name:** azd names it `rg-<environmentName>`, for example `rg-SergeTest`. To get a custom name such as `rgSergeTest`, you need the exported Bicep (Option B).
+- **No customization:** SKUs, names, tags and `minReplicas` come from Aspire defaults. Change them in `AppHost.cs` or export the Bicep.
+- **Changes to `AppHost.cs` apply automatically** on the next `azd up` or `azd provision`, because nothing is exported that could get out of sync.
+- You can switch to Option B at any time by running `azd infra gen`.
+
+### Option B: Deploy with exported Bicep (this repo)
+The steps below describe how `infra/` was generated and customized.
+
+### How the Bicep was created
+Run from the repo root:
+```powershell
+azd init --from-code -e sergetest   # detects the AppHost, creates azure.yaml and .azure/ (git-ignored)
+azd infra gen                       # writes the Bicep files to infra/
+```
+
+Generated files:
+
+| File | Contents |
+|---|---|
+| `azure.yaml` | Tells azd that the app is defined by the AppHost project |
+| `infra/main.bicep` | Subscription-level entry point: creates the resource group and calls the modules |
+| `infra/main.parameters.json` | Parameter values that azd fills in from the environment (`AZURE_ENV_NAME`, `AZURE_LOCATION`, `AZURE_RESOURCE_GROUP`) |
+| `infra/resources.bicep` | Managed identity, Container Registry, Log Analytics, Container Apps environment |
+| `infra/sql/sql.module.bicep` | Azure SQL server, firewall rule for Azure services, `Phones` database |
+| `infra/sql-roles/sql-roles.module.bicep` | Adds the API's managed identity as a SQL user (`db_owner`) |
+| `ImportingFilesDemoAPIAngularUI.AppHost/infra/server.tmpl.yaml` | Container App definition for the API |
+| `next-steps.md` | azd's guidance notes |
+
+### Customization: fixed resource group name
+By default azd names the resource group `rg-<environmentName>`. To put everything in `rgSergeTest`, the generated files were changed as follows.
+
+`infra/main.bicep`:
+```bicep
+param resourceGroupName string = 'rgSergeTest'
+
+resource rg 'Microsoft.Resources/resourceGroups@2022-09-01' = {
+  name: resourceGroupName
+  ...
+}
+```
+
+`infra/main.parameters.json`:
+```json
+"resourceGroupName": {
+  "value": "${AZURE_RESOURCE_GROUP=rgSergeTest}"
+}
+```
+
+And the azd environment value:
+```powershell
+azd env set AZURE_RESOURCE_GROUP rgSergeTest
+```
+
+> **Important:** re-running `azd infra gen` (for example, after changing `AppHost.cs`) overwrites `infra/`, including this customization. Re-apply it afterwards, or make small changes directly in the Bicep instead of regenerating.
+
+### Deploy
+```powershell
+azd auth login
+azd up          # asks for the subscription and region, then provisions rgSergeTest and deploys the app
+```
+At the end azd prints the app URL. The Angular UI is served at `/`. Swagger is only enabled in Development, so it is not available in Azure.
+
+The API creates `dbo.FileImports` on first use, and the managed identity has `db_owner` rights, so no manual SQL setup is needed.
+
+> Use an Azure subscription approved by court IT, and do not upload real court records or personal data to a test environment unless policy allows it.
+
+### Day-to-day commands
+
+| Task | Command |
+|---|---|
+| Redeploy code only | `azd deploy` |
+| Re-apply infrastructure changes (Bicep) | `azd provision` |
+| Show environment values | `azd env get-values` |
+| Create a GitHub Actions pipeline (`.yml`) | `azd pipeline config` |
+| Tear everything down | `azd down --purge` (or delete `rgSergeTest` in the Azure portal) |
+
+### Notes for large uploads
+In Azure, very large single-request uploads (multi-GB) can hit ingress timeouts or request limits. If that becomes a problem, upload to Azure Blob Storage and import from there (Aspire: `builder.AddAzureStorage("storage").RunAsEmulator().AddBlobs("imports")`).
